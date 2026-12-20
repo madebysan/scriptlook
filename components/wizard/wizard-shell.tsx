@@ -112,10 +112,21 @@ export function WizardShell() {
   const storyboardImagesRef = useRef<Record<number, SavedImage>>(storyboardImages);
   const posterImagesRef = useRef<Record<number, SavedImage>>(posterImages);
 
+  const [storageIssue, setStorageIssue] = useState<"save" | "clear" | null>(null);
+  useEffect(() => {
+    if (!storageIssue) return;
+    const warnOnLeave = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warnOnLeave);
+    return () => window.removeEventListener("beforeunload", warnOnLeave);
+  }, [storageIssue]);
+
   const persistProject = useCallback(
     (project: SavedProject) => {
       projectSnapshotRef.current = project;
-      saveProject(project);
+      setStorageIssue(saveProject(project) ? null : "save");
     },
     [],
   );
@@ -282,7 +293,12 @@ export function WizardShell() {
   };
 
   const handleStartOver = () => {
-    clearProject();
+    if (!clearProject()) {
+      setStorageIssue("clear");
+      return;
+    }
+    projectSnapshotRef.current = null;
+    setStorageIssue(null);
     setCurrentStep(1);
     setJsonData("");
     setDeliverables([...DEFAULT_DELIVERABLES]);
@@ -819,6 +835,11 @@ export function WizardShell() {
                   data-ui-audio="open"
                   className="paper-motion-button inline-flex min-h-10 shrink-0 items-center border-2 border-foreground bg-[var(--paper-sheet)] px-4 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                   aria-label="Back to Scriptlook homepage"
+                  onNavigate={(event) => {
+                    if (storageIssue && !window.confirm("Browser storage failed. Leave without downloading a copy?")) {
+                      event.preventDefault();
+                    }
+                  }}
                 >
                   <span className="form-sec-head text-[15px] leading-none">Scriptlook</span>
                   <span className="ml-3 hidden border-l border-foreground/40 pl-3 font-mono text-[9px] font-bold uppercase tracking-[0.1em] text-foreground/60 sm:inline">
@@ -842,7 +863,7 @@ export function WizardShell() {
                   <span className="hidden text-primary/70 sm:inline">images</span>
                 </button>
               )}
-              {hasActiveProject && (
+              {hasActiveProject && !storageIssue && (
                 <HeaderButton
                   icon={<Printer size={14} />}
                   label="Print view"
@@ -866,7 +887,9 @@ export function WizardShell() {
                     <AlertDialogHeader>
                       <AlertDialogTitle>Start over?</AlertDialogTitle>
                       <AlertDialogDescription>
-                        This clears the report, images, and edits from this browser.
+                        This clears the active report, images and edits from this browser.
+                        Generated text in the local .cache folder stays on disk.
+                        {storageIssue && " Download your latest edits before discarding this project."}
                       </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
@@ -923,7 +946,7 @@ export function WizardShell() {
                     hasActiveProject
                       ? "divider"
                       : null,
-                    hasActiveProject
+                    hasActiveProject && !storageIssue
                       ? {
                           icon: <FileText size={14} />,
                           label: "Download as PDF",
@@ -960,6 +983,38 @@ export function WizardShell() {
           </div>
         </div>
       </header>
+
+      {storageIssue && (
+        <div role="alert" className="sticky top-0 z-40 border-b-2 border-foreground bg-[var(--paper-highlight)] px-4 py-3 text-sm text-foreground print:hidden">
+          <div className="mx-auto flex max-w-[1132px] flex-wrap items-center gap-3">
+            <p className="w-full sm:min-w-[180px] sm:flex-1">
+              <strong>{storageIssue === "save" ? "Changes not saved." : "Project could not be cleared."}</strong>{" "}
+              Check browser storage. Download a private copy before leaving.
+            </p>
+            <button
+              type="button"
+              className="min-h-10 border-2 border-foreground px-2 font-bold sm:px-3"
+              onClick={() => {
+                const latest = projectSnapshotRef.current;
+                if (storageIssue === "clear") handleStartOver();
+                else if (latest) persistProject(latest);
+              }}
+            >
+              {storageIssue === "save" ? "Retry save" : "Retry clear"}
+            </button>
+            <button
+              type="button"
+              className="min-h-10 border-2 border-foreground bg-foreground px-2 font-bold text-background sm:px-3"
+              onClick={() => {
+                const latest = projectSnapshotRef.current;
+                if (latest) downloadBlob(JSON.stringify(latest, null, 2), "scriptlook-project.json", "application/json");
+              }}
+            >
+              Download project
+            </button>
+          </div>
+        </div>
+      )}
 
       <main
         className={`mx-auto px-4 pb-10 pt-6 sm:px-6 sm:pb-12 sm:pt-8 ${

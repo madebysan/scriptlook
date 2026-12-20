@@ -30,6 +30,8 @@ Your OpenAI or Claude key turns the screenplay into structured scenes, character
 
 There's no database or analytics. Your keys and the active project stay in the browser's `localStorage`, PDFs are parsed in the browser, and generation sends the extracted text only to the providers you picked. Check their pricing and data policies before sending material you don't own. Generated deck text is also cached in a `.cache/` folder next to the app, so repeating a run on the same breakdown doesn't call the provider twice; delete the folder any time. The hosted site at scriptlook.com shows example decks only and accepts no uploads or keys.
 
+When a project save fails, keep the tab open. Use **Download project** to keep a private JSON copy of your current breakdown, documents, edits and image links. The copy is for recovery and inspection. It does not include provider settings or separate image files. Free up browser storage and choose **Retry save** before printing or reloading. **Start over** clears the active browser project. To clear generated text on disk too, remove the local `.cache/` folder separately.
+
 ## Install
 
 You need Node.js 20.9 or newer and an OpenAI or Claude key. Run `npm install` and `npm run dev`, open http://localhost:3000, and add your keys in **Settings**. A TMDB key is optional, for poster thumbnails of film and soundtrack references. This product uses the TMDB API but is not endorsed or certified by TMDB.

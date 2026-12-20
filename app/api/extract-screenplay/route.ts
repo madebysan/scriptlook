@@ -51,6 +51,7 @@ type OpenAIExtractionResponse = {
 };
 
 export async function POST(request: NextRequest) {
+  let invalidReplyLength: number | undefined;
   let extractionProvider: TextProvider = "anthropic";
   try {
     const body = (await request.json()) as {
@@ -90,7 +91,6 @@ export async function POST(request: NextRequest) {
         : null;
 
     let extractionUsage: ExtractionUsage | undefined;
-    let stopReason: string | null = null;
     let output: string;
     if (extractionProvider === "openai") {
       const result = await callOpenAIExtraction({
@@ -98,20 +98,12 @@ export async function POST(request: NextRequest) {
         text,
       });
       extractionUsage = result.usage;
-      stopReason = result.stopReason;
       if (result.stopReason === "length") {
         throw new Error("screenplay_too_long");
       }
       const validJson = extractJson(result.output);
       if (!validJson) {
-        console.error("[extract-screenplay] could not extract OpenAI JSON", {
-          stopReason,
-          outputLength: result.output.length,
-          head: result.output.slice(0, 200),
-          tail: result.output.slice(-200),
-          inputTokens: extractionUsage?.input_tokens,
-          outputTokens: extractionUsage?.output_tokens,
-        });
+        invalidReplyLength = result.output.length;
         throw new Error("invalid_extraction_json");
       }
       output = validJson;
@@ -142,21 +134,13 @@ export async function POST(request: NextRequest) {
       });
       const message = await stream.finalMessage();
       extractionUsage = message.usage;
-      stopReason = message.stop_reason;
       if (isClaudeReplyCutOff(message)) {
         throw new Error("screenplay_too_long");
       }
       const rawOutput = readClaudeText(message);
       const validJson = extractJson(rawOutput);
       if (!validJson) {
-        console.error("[extract-screenplay] could not extract JSON", {
-          stopReason,
-          outputLength: rawOutput.length,
-          head: rawOutput.slice(0, 200),
-          tail: rawOutput.slice(-200),
-          inputTokens: extractionUsage?.input_tokens,
-          outputTokens: extractionUsage?.output_tokens,
-        });
+        invalidReplyLength = rawOutput.length;
         throw new Error("invalid_extraction_json");
       }
       output = validJson;
@@ -172,7 +156,12 @@ export async function POST(request: NextRequest) {
       },
     });
   } catch (error) {
-    console.error("Extraction error:", error);
+    // Provider exceptions and malformed responses may contain screenplay excerpts.
+    console.error("[extract-screenplay] request failed", {
+      requestId: crypto.randomUUID(),
+      provider: extractionProvider,
+      invalidReplyLength,
+    });
     if (error instanceof Error && error.message === "screenplay_too_long") {
       return NextResponse.json(
         {
@@ -208,7 +197,11 @@ export async function POST(request: NextRequest) {
     }
     const providerError = mapTextProviderError(error, extractionProvider, "screenplay extraction");
     return NextResponse.json(
-      { error: providerError.message },
+      {
+        error: [401, 402, 429, 502].includes(providerError.status)
+          ? providerError.message
+          : "The provider could not finish the breakdown. Try again or choose another provider.",
+      },
       { status: providerError.status },
     );
   }

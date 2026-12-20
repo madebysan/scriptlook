@@ -54,17 +54,22 @@ export function loadProject(): SavedProject | null {
   }
 }
 
-export function saveProject(project: SavedProject): void {
+export function saveProject(project: SavedProject): boolean {
   try {
     localStorage.setItem(PROJECT_KEY, JSON.stringify(project));
+    return true;
   } catch {
-    // Storage full — nothing to prune in single-project mode; give up silently.
+    return false;
   }
 }
 
-export function clearProject(): void {
-  if (typeof window === "undefined") return;
-  localStorage.removeItem(PROJECT_KEY);
+export function clearProject(): boolean {
+  try {
+    localStorage.removeItem(PROJECT_KEY);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function extractTitle(jsonData: string): string {
