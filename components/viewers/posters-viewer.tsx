@@ -8,13 +8,15 @@ import type { SavedImage } from "@/lib/reports";
 type PostersViewerProps = {
   posterContent: string | null;
   posterImages: Record<number, SavedImage>;
-  onPosterImagesChange: (images: Record<number, SavedImage>) => void;
+  onPosterImageSave: (conceptNumber: number, url: string) => boolean;
+  isProjectOpen: () => boolean;
 };
 
 export function PostersViewer({
   posterContent,
   posterImages,
-  onPosterImagesChange,
+  onPosterImageSave,
+  isProjectOpen,
 }: PostersViewerProps) {
   return (
     <div className="max-w-5xl">
@@ -34,7 +36,8 @@ export function PostersViewer({
         <PosterConceptsViewer
           content={posterContent}
           savedImages={posterImages}
-          onImagesChange={onPosterImagesChange}
+          onImageSave={onPosterImageSave}
+          isProjectOpen={isProjectOpen}
         />
       ) : (
         <p className="text-sm text-muted-foreground py-12 text-center tracking-normal">

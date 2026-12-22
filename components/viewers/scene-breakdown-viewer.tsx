@@ -19,6 +19,7 @@ import { SectionHead } from "@/components/ui/section-head";
 import { ListOrdered, BarChart3, Film } from "lucide-react";
 import { SectionLabelPill } from "@/components/ui/inline-chip";
 import { getStylePrefix } from "@/lib/image-prompts";
+import { toSingleLine } from "@/lib/markdown-utils";
 import type { SavedImage } from "@/lib/reports";
 import { useApiKeys } from "@/lib/api-keys-context";
 import { ShotListSection } from "./shot-list-section";
@@ -38,6 +39,9 @@ export type Scene = {
 
 type Overview = { label: string; value: string }[];
 
+const SCENE_HEADING = /^### Scene (\d+):\s*(.+)/;
+const FIELD_LINE = /^- \*\*(.+?):\*\*\s*(.+)/;
+
 export function parseSceneBreakdown(md: string): { title: string; overview: Overview; scenes: Scene[] } {
   const lines = md.split("\n");
   let title = "";
@@ -51,7 +55,7 @@ export function parseSceneBreakdown(md: string): { title: string; overview: Over
       continue;
     }
 
-    const sceneMatch = line.match(/^### Scene (\d+):\s*(.+)/);
+    const sceneMatch = line.match(SCENE_HEADING);
     if (sceneMatch) {
       if (current) scenes.push(current);
       const slugLine = sceneMatch[2].trim();
@@ -67,7 +71,7 @@ export function parseSceneBreakdown(md: string): { title: string; overview: Over
       continue;
     }
 
-    const fieldMatch = line.match(/^- \*\*(.+?):\*\*\s*(.+)/);
+    const fieldMatch = line.match(FIELD_LINE);
     if (fieldMatch) {
       if (current) {
         current.fields.push({ label: fieldMatch[1], value: fieldMatch[2] });
@@ -87,20 +91,46 @@ export function parseSceneBreakdown(md: string): { title: string; overview: Over
   return { title, overview, scenes };
 }
 
-function scenesToMarkdown(title: string, overview: Overview, scenes: Scene[]): string {
-  let md = `# Scene Breakdown: ${title}\n\n`;
-  for (const item of overview) {
-    md += `- **${item.label}:** ${item.value}\n`;
+function isSceneHeading(line: string, sceneNumber: number): boolean {
+  const match = line.match(SCENE_HEADING);
+  return match !== null && parseInt(match[1]) === sceneNumber;
+}
+
+// Rewrite one scene's heading and field lines in place. Everything else in the
+// document, including text the viewer does not show, stays as it was.
+export function replaceSceneInMarkdown(md: string, scene: Scene): string {
+  const lines = md.split("\n");
+  const start = lines.findIndex((line) => isSceneHeading(line, scene.number));
+  if (start === -1) return md;
+  lines[start] = `### Scene ${scene.number}: ${toSingleLine(scene.slugLine)}`;
+
+  // Same walk as parseSceneBreakdown: the nth field line is the nth field.
+  let fieldIndex = 0;
+  for (let i = start + 1; i < lines.length && !SCENE_HEADING.test(lines[i]); i++) {
+    if (!FIELD_LINE.test(lines[i])) continue;
+    const field = scene.fields[fieldIndex++];
+    if (field) lines[i] = `- **${field.label}:** ${toSingleLine(field.value)}`;
   }
-  md += "\n";
-  for (const scene of scenes) {
-    md += `### Scene ${scene.number}: ${scene.slugLine}\n`;
-    for (const field of scene.fields) {
-      md += `- **${field.label}:** ${field.value}\n`;
-    }
-    md += "\n";
+  return lines.join("\n");
+}
+
+export function removeSceneFromMarkdown(md: string, sceneNumber: number): string {
+  const lines = md.split("\n");
+  const kept: string[] = [];
+  let removing = false;
+  // Field lines after the block, up to the next scene, are shown as part of
+  // this scene, so they go with it instead of moving to the scene before.
+  let ownsFields = false;
+  for (const line of lines) {
+    if (/^#{1,3} /.test(line)) removing = isSceneHeading(line, sceneNumber);
+    if (SCENE_HEADING.test(line)) ownsFields = removing;
+    if (!removing && !(ownsFields && FIELD_LINE.test(line))) kept.push(line);
   }
-  return md;
+  if (kept.some((line) => SCENE_HEADING.test(line))) return kept.join("\n");
+  // That was the only scene left. Text after it, such as the summary
+  // statistics, would now be read as part of the overview.
+  const start = lines.findIndex((line) => isSceneHeading(line, sceneNumber));
+  return start === -1 ? md : lines.slice(0, start).join("\n");
 }
 
 const INT_EXT_STYLES = {
@@ -232,12 +262,14 @@ function SceneEditForm({
 type SceneBreakdownViewerProps = {
   content: string;
   jsonData?: string;
-  onContentChange?: (newContent: string) => void;
+  onContentChange?: (update: (content: string) => string) => void;
   storyboardContent?: string | null;
   storyboardImages?: Record<number, SavedImage>;
-  onStoryboardImagesChange?: (images: Record<number, SavedImage>) => void;
+  // Returns false once the project is gone, so a batch can stop.
+  onStoryboardImageSave?: (sceneNumber: number, url: string) => boolean;
+  isProjectOpen?: () => boolean;
   promptOverrides?: Record<number, string>;
-  onPromptOverridesChange?: (overrides: Record<number, string>) => void;
+  onPromptOverrideSave?: (sceneNumber: number, prompt: string) => void;
 };
 
 export function SceneBreakdownViewer({
@@ -246,9 +278,10 @@ export function SceneBreakdownViewer({
   onContentChange,
   storyboardContent,
   storyboardImages,
-  onStoryboardImagesChange,
+  onStoryboardImageSave,
+  isProjectOpen = () => true,
   promptOverrides,
-  onPromptOverridesChange,
+  onPromptOverrideSave,
 }: SceneBreakdownViewerProps) {
   const parsed = useMemo(() => parseSceneBreakdown(content), [content]);
   const screenplay = useMemo(
@@ -308,7 +341,7 @@ export function SceneBreakdownViewer({
 
   const generateImage = async (sceneNumber: number) => {
     const sb = resolveStoryboardScene(sceneNumber);
-    if (!sb || !onStoryboardImagesChange || !storyboardImages) return;
+    if (!sb || !onStoryboardImageSave || !storyboardImages) return;
     const keys = await ensureKeys({ requireFal: true });
     if (!keys) return;
     setLocalImages((prev) => ({ ...prev, [sceneNumber]: { status: "generating" } }));
@@ -327,7 +360,7 @@ export function SceneBreakdownViewer({
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const { url } = await res.json();
       setLocalImages((prev) => ({ ...prev, [sceneNumber]: { status: "done", url } }));
-      onStoryboardImagesChange({ ...storyboardImages, [sceneNumber]: { status: "done", url } });
+      onStoryboardImageSave(sceneNumber, url);
     } catch (error) {
       setLocalImages((prev) => ({
         ...prev,
@@ -340,7 +373,7 @@ export function SceneBreakdownViewer({
   };
 
   const generateAllImages = async () => {
-    if (!onStoryboardImagesChange || !storyboardImages) return;
+    if (!onStoryboardImageSave || !storyboardImages) return;
     const toGenerate = parsed.scenes.filter(
       (scene) => storyboardByNumber[scene.number] && !storyboardImages[scene.number],
     );
@@ -353,10 +386,8 @@ export function SceneBreakdownViewer({
     setGeneratingAll(true);
     setGenAllProgress({ done: 0, total: toGenerate.length });
 
-    let accumulated = { ...storyboardImages };
-
     for (let i = 0; i < toGenerate.length; i++) {
-      if (cancelRef.current) break;
+      if (cancelRef.current || !isProjectOpen()) break;
       const scene = toGenerate[i];
       const sb = resolveStoryboardScene(scene.number);
       if (!sb) continue;
@@ -377,8 +408,7 @@ export function SceneBreakdownViewer({
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const { url } = await res.json();
         setLocalImages((prev) => ({ ...prev, [scene.number]: { status: "done", url } }));
-        accumulated = { ...accumulated, [scene.number]: { status: "done" as const, url } };
-        onStoryboardImagesChange(accumulated);
+        if (!onStoryboardImageSave(scene.number, url)) break;
       } catch {
         setLocalImages((prev) => ({
           ...prev,
@@ -392,7 +422,7 @@ export function SceneBreakdownViewer({
 
   const regenPrompt = async (sceneNumber: number) => {
     const sb = resolveStoryboardScene(sceneNumber);
-    if (!sb || !onPromptOverridesChange) return;
+    if (!sb || !onPromptOverrideSave) return;
     const keys = await ensureKeys();
     if (!keys) return;
     setRegenPromptStates((prev) => ({ ...prev, [sceneNumber]: "loading" }));
@@ -410,7 +440,7 @@ export function SceneBreakdownViewer({
       });
       if (!res.ok) throw new Error("Failed");
       const { prompt } = await res.json();
-      onPromptOverridesChange({ ...(promptOverrides || {}), [sceneNumber]: prompt });
+      onPromptOverrideSave(sceneNumber, prompt);
     } catch {
       // silently fail
     }
@@ -449,8 +479,8 @@ export function SceneBreakdownViewer({
   };
 
   const savePromptEdit = (sceneNumber: number, newPrompt: string) => {
-    if (!onPromptOverridesChange) return;
-    onPromptOverridesChange({ ...(promptOverrides || {}), [sceneNumber]: newPrompt });
+    if (!onPromptOverrideSave) return;
+    onPromptOverrideSave(sceneNumber, newPrompt);
     setEditingPromptScene(null);
   };
 
@@ -462,7 +492,7 @@ export function SceneBreakdownViewer({
     setTimeout(() => setCopiedScene(null), 2000);
   };
 
-  const { title, overview, scenes } = parsed;
+  const { overview, scenes } = parsed;
   const numericOverview = overview.filter((item) => getLeadingNumber(item.value));
 
   const toggleScene = (num: number) => {
@@ -479,15 +509,13 @@ export function SceneBreakdownViewer({
 
   const handleEditSave = (updated: Scene) => {
     if (!onContentChange) return;
-    const newScenes = scenes.map((s) => (s.number === updated.number ? updated : s));
-    onContentChange(scenesToMarkdown(title, overview, newScenes));
+    onContentChange((current) => replaceSceneInMarkdown(current, updated));
     setEditingScene(null);
   };
 
   const handleDeleteScene = (num: number) => {
     if (!onContentChange) return;
-    const newScenes = scenes.filter((s) => s.number !== num);
-    onContentChange(scenesToMarkdown(title, overview, newScenes));
+    onContentChange((current) => removeSceneFromMarkdown(current, num));
   };
 
   // Group scenes by location (lowercase key), ordered by first appearance.
@@ -581,7 +609,7 @@ export function SceneBreakdownViewer({
                   Location
                 </button>
               </div>
-              {storyboardContent && onStoryboardImagesChange && (
+              {storyboardContent && onStoryboardImageSave && (
                 generatingAll ? (
                   <button
                     onClick={() => { cancelRef.current = true; }}

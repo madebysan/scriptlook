@@ -47,7 +47,9 @@ const EMPTY_PROPS: PropMaster[] = [];
 type ProductionViewerProps = {
   jsonData: string;
   propImages: Record<string, SavedImage>;
-  onPropImagesChange: (images: Record<string, SavedImage>) => void;
+  // Returns false once the project is gone, so a batch can stop.
+  onPropImageSave: (item: string, url: string) => boolean;
+  isProjectOpen: () => boolean;
 };
 
 function parseData(jsonData: string): ScreenplayData {
@@ -63,7 +65,8 @@ type WardrobeEntry = { scene: number; note: string };
 export function ProductionViewer({
   jsonData,
   propImages,
-  onPropImagesChange,
+  onPropImageSave,
+  isProjectOpen,
 }: ProductionViewerProps) {
   // Parse once per jsonData change: the wardrobe grouping below depends on
   // stable `scenes` / `characters` references to stay memoized.
@@ -122,7 +125,7 @@ export function ProductionViewer({
     if (!keys) return;
     const result = await fetchPropImage(prop, keys.falKey);
     if (result) {
-      onPropImagesChange({ ...propImages, [prop.item]: { status: "done", url: result.url } });
+      onPropImageSave(prop.item, result.url);
     }
   };
 
@@ -135,15 +138,11 @@ export function ProductionViewer({
     setGeneratingAll(true);
     setGenAllProgress({ done: 0, total: toGenerate.length });
 
-    let accumulated: Record<string, SavedImage> = { ...propImages };
     for (let i = 0; i < toGenerate.length; i++) {
-      if (cancelRef.current) break;
+      if (cancelRef.current || !isProjectOpen()) break;
       const prop = toGenerate[i];
       const result = await fetchPropImage(prop, keys.falKey);
-      if (result) {
-        accumulated = { ...accumulated, [prop.item]: { status: "done", url: result.url } };
-        onPropImagesChange(accumulated);
-      }
+      if (result && !onPropImageSave(prop.item, result.url)) break;
       setGenAllProgress({ done: i + 1, total: toGenerate.length });
     }
     setGeneratingAll(false);

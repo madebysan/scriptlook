@@ -192,7 +192,7 @@ function AtmosphereSection({
 type MoodAndToneViewerProps = {
   content: string;
   jsonData?: string;
-  onContentUpdate?: (newContent: string) => void;
+  onContentUpdate?: (update: (content: string) => string) => void;
 };
 
 export function MoodAndToneViewer({ content, jsonData, onContentUpdate }: MoodAndToneViewerProps) {
@@ -252,11 +252,11 @@ export function MoodAndToneViewer({ content, jsonData, onContentUpdate }: MoodAn
       // Detect multi-section payload — if Claude returned more than one ##
       // heading, splice each separately. Otherwise standard single replace.
       const headingCount = (newSection.match(/^##\s+/gm) || []).length;
-      const updated =
+      onContentUpdate((current) =>
         headingCount > 1
-          ? applyMultiSectionReplace(content, newSection)
-          : replaceMarkdownSection(content, primarySectionHeading, newSection);
-      onContentUpdate(updated);
+          ? applyMultiSectionReplace(current, newSection)
+          : replaceMarkdownSection(current, primarySectionHeading, newSection),
+      );
     });
   }
 

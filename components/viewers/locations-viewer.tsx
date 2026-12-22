@@ -53,7 +53,9 @@ type LocationImageState = {
 type LocationsViewerProps = {
   jsonData: string;
   locationImages: Record<string, SavedImage>;
-  onLocationImagesChange: (images: Record<string, SavedImage>) => void;
+  // Returns false once the project is gone, so a batch can stop.
+  onLocationImageSave: (key: string, url: string) => boolean;
+  isProjectOpen: () => boolean;
 };
 
 function parseLocations(jsonData: string): { locations: LocationData[]; scenes: SceneData[] } {
@@ -71,7 +73,8 @@ function parseLocations(jsonData: string): { locations: LocationData[]; scenes: 
 export function LocationsViewer({
   jsonData,
   locationImages,
-  onLocationImagesChange,
+  onLocationImageSave,
+  isProjectOpen,
 }: LocationsViewerProps) {
   const { locations, scenes } = parseLocations(jsonData);
   const [expanded, setExpanded] = useState<Set<string>>(
@@ -142,10 +145,7 @@ export function LocationsViewer({
     if (!keys) return;
     const result = await fetchLocationImage(location, keys.falKey);
     if (result) {
-      onLocationImagesChange({
-        ...locationImages,
-        [result.key]: { status: "done", url: result.url },
-      });
+      onLocationImageSave(result.key, result.url);
     }
   };
 
@@ -159,18 +159,11 @@ export function LocationsViewer({
     setGeneratingPriority(true);
     setPriorityProgress({ done: 0, total: toGenerate.length });
 
-    let accumulated: Record<string, SavedImage> = { ...locationImages };
     for (let i = 0; i < toGenerate.length; i++) {
-      if (cancelRef.current) break;
+      if (cancelRef.current || !isProjectOpen()) break;
       const location = toGenerate[i];
       const result = await fetchLocationImage(location, keys.falKey);
-      if (result) {
-        accumulated = {
-          ...accumulated,
-          [result.key]: { status: "done", url: result.url },
-        };
-        onLocationImagesChange(accumulated);
-      }
+      if (result && !onLocationImageSave(result.key, result.url)) break;
       setPriorityProgress({ done: i + 1, total: toGenerate.length });
     }
     setGeneratingPriority(false);

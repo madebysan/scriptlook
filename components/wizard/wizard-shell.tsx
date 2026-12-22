@@ -40,6 +40,17 @@ import type { TextProvider } from "@/lib/ai-providers";
 import type { ImageModel } from "@/lib/image-models";
 import { getStylePrefix } from "@/lib/image-prompts";
 import {
+  type ImageCollection,
+  type ProjectUpdate,
+  isLatestRun,
+  isProjectOpen,
+  registerWorkspace,
+  saveDetachedProject,
+  saveProjectImage,
+  setLatestRun,
+  updateProject,
+} from "@/lib/project-session";
+import {
   buildLocationImagePrompt,
   getLocationImageKey,
   getPriorityLocations,
@@ -73,11 +84,41 @@ function buildPendingDocuments(deliverables: readonly DeliverableId[]): Document
   }));
 }
 
+type ImageTaskKind = "portrait" | "prop" | "location" | "storyboard" | "poster";
+type ImageTask = {
+  key: string;
+  kind: ImageTaskKind;
+  run: (falKey: string) => Promise<void>;
+};
+
+// One image queue. Cancelling retires the whole object, so requests still in
+// flight from an old queue cannot touch the keys or the progress of a new one.
+type ImageQueue = {
+  tasks: ImageTask[];
+  enqueuedKeys: Set<string>;
+  workerActive: boolean;
+  inFlight: number;
+  cancelled: boolean;
+};
+
+function createImageQueue(): ImageQueue {
+  return { tasks: [], enqueuedKeys: new Set(), workerActive: false, inFlight: 0, cancelled: false };
+}
+
+function cancelImageQueue(queue: ImageQueue) {
+  queue.cancelled = true;
+  queue.tasks.length = 0;
+  queue.enqueuedKeys.clear();
+}
+
+const IDLE_IMAGE_GEN = { running: false, done: 0, total: 0, failed: 0 };
+
 export function WizardShell() {
   const router = useRouter();
   const { settings, apiProvider, textModel, falKey } = useApiKeys();
   const [hydrated, setHydrated] = useState(false);
   const [currentStep, setCurrentStep] = useState(1);
+  const [projectId, setProjectId] = useState<string | null>(null);
   const [jsonData, setJsonData] = useState<string>("");
   const [deliverables, setDeliverables] = useState<DeliverableId[]>([...DEFAULT_DELIVERABLES]);
   const [documents, setDocuments] = useState<DocumentResult[]>(() => buildPendingDocuments(DEFAULT_DELIVERABLES));
@@ -90,8 +131,11 @@ export function WizardShell() {
   const [retryingFailed, setRetryingFailed] = useState(false);
   // The provider, key and model a writing run was confirmed with. Fixed at
   // confirmation so a change in Settings mid-run cannot split one deck across
-  // two models.
+  // two models. `projectId` is the project the run writes to; a retry fills in
+  // the open project, a first run creates a new one.
   const [runConfig, setRunConfig] = useState<{
+    projectId: string;
+    isRetry: boolean;
     provider: TextProvider;
     apiKey: string;
     model: string;
@@ -105,12 +149,10 @@ export function WizardShell() {
   const [propImages, setPropImages] = useState<Record<string, SavedImage>>({});
   const [locationImages, setLocationImages] = useState<Record<string, SavedImage>>({});
   const [disabledItems, setDisabledItems] = useState<Record<string, boolean>>({});
+  // The latest version of the open project. Every change is built from this,
+  // never from the state of an older render.
   const projectSnapshotRef = useRef<SavedProject | null>(null);
-  const portraitsRef = useRef<Record<string, SavedImage>>(portraits);
-  const propImagesRef = useRef<Record<string, SavedImage>>(propImages);
-  const locationImagesRef = useRef<Record<string, SavedImage>>(locationImages);
-  const storyboardImagesRef = useRef<Record<number, SavedImage>>(storyboardImages);
-  const posterImagesRef = useRef<Record<number, SavedImage>>(posterImages);
+  const mountedRef = useRef(false);
 
   const [storageIssue, setStorageIssue] = useState<"save" | "clear" | null>(null);
   useEffect(() => {
@@ -131,13 +173,53 @@ export function WizardShell() {
     [],
   );
 
-  const persistProjectPatch = useCallback(
-    (patch: Partial<SavedProject>) => {
-      const current = projectSnapshotRef.current;
-      if (!current) return;
-      persistProject({ ...current, ...patch });
+  // Save the next version of the project and show whatever changed in it.
+  const commitProject = useCallback(
+    (next: SavedProject) => {
+      const previous = projectSnapshotRef.current;
+      persistProject(next);
+      setProjectId(next.createdAt);
+      if (next.jsonData !== previous?.jsonData) setJsonData(next.jsonData ?? "");
+      if (next.images !== previous?.images) setStoryboardImages(next.images ?? {});
+      if (next.promptOverrides !== previous?.promptOverrides) setPromptOverrides(next.promptOverrides ?? {});
+      if (next.posterImages !== previous?.posterImages) setPosterImages(next.posterImages ?? {});
+      if (next.portraits !== previous?.portraits) setPortraits(next.portraits ?? {});
+      if (next.propImages !== previous?.propImages) setPropImages(next.propImages ?? {});
+      if (next.locationImages !== previous?.locationImages) setLocationImages(next.locationImages ?? {});
+      if (next.disabledItems !== previous?.disabledItems) setDisabledItems(next.disabledItems ?? {});
+      if (next.documents !== previous?.documents) {
+        // Unfinished sections keep their on-screen status: a retry may be
+        // writing them right now.
+        setDocuments((shown) =>
+          shown.map((doc) => {
+            const written = next.documents.find((d) => d.slug === doc.slug);
+            return written?.status === "done" ? written : doc;
+          }),
+        );
+      }
     },
     [persistProject],
+  );
+
+  // Set up again on every mount, so React's double mount in development does not
+  // leave the workspace marked as gone.
+  useEffect(() => {
+    mountedRef.current = true;
+    const unregister = registerWorkspace({
+      getProject: () => projectSnapshotRef.current,
+      commit: commitProject,
+    });
+    return () => {
+      mountedRef.current = false;
+      unregister();
+    };
+  }, [commitProject]);
+
+  // Bound to the project on screen: work started here that finishes after
+  // Start Over still points at the old project, and is dropped.
+  const editProject = useCallback(
+    (update: ProjectUpdate) => projectId !== null && updateProject(projectId, update),
+    [projectId],
   );
 
   // Hydrate from localStorage on mount.
@@ -149,6 +231,7 @@ export function WizardShell() {
     const project = loadProject();
     if (project) {
       projectSnapshotRef.current = project;
+      setProjectId(project.createdAt);
       setJsonData(project.jsonData || "");
       setDocuments(
         project.documents.map((d) => ({
@@ -201,9 +284,11 @@ export function WizardShell() {
     setLocationImages({});
     setDisabledItems({});
     setCurrentStep(3);
-    persistProject({
+    const createdAt = new Date().toISOString();
+    setLatestRun(createdAt);
+    commitProject({
       title: extractTitle(nextJsonData),
-      createdAt: new Date().toISOString(),
+      createdAt,
       jsonData: nextJsonData,
       deliverables: resolvedDeliverables,
       documents: [],
@@ -220,8 +305,10 @@ export function WizardShell() {
     const config = { provider: apiProvider, apiKey: confirmedKey, model: textModel };
 
     if (retryingFailed) {
+      if (projectId === null) return;
       // Run again only what did not finish; finished sections are kept.
-      setRunConfig(config);
+      setLatestRun(projectId);
+      setRunConfig({ ...config, projectId, isRetry: true });
       setDocuments((current) =>
         current.map((doc) =>
           doc.status === "done" ? doc : { ...doc, status: "pending", content: null, error: null },
@@ -234,7 +321,9 @@ export function WizardShell() {
     }
 
     if (!pendingJson) return;
-    setRunConfig(config);
+    const createdAt = new Date().toISOString();
+    setLatestRun(createdAt);
+    setRunConfig({ ...config, projectId: createdAt, isRetry: false });
     setJsonData(pendingJson);
     setPendingJson(null);
     setShowTextConfirmation(false);
@@ -246,39 +335,59 @@ export function WizardShell() {
     setShowTextConfirmation(true);
   };
 
+  // Progress from a run that Start Over has discarded must not reach the
+  // sections of the next film.
+  const setRunDocuments = useCallback<React.Dispatch<React.SetStateAction<DocumentResult[]>>>(
+    (action) => {
+      if (runConfig && isLatestRun(runConfig.projectId)) setDocuments(action);
+    },
+    [runConfig],
+  );
+
   const handleGenerationComplete = useCallback(
     (results: DocumentResult[]) => {
-      setDocuments(results);
-      setCurrentStep(3);
+      if (!runConfig || !isLatestRun(runConfig.projectId)) return;
+      const written: SavedProject["documents"] = results.map((d) => ({
+        name: d.name,
+        slug: d.slug,
+        status: d.status === "done" ? "done" : "error",
+        content: d.content,
+        error: d.error,
+      }));
 
-      persistProject({
-        title: extractTitle(jsonData),
-        createdAt: new Date().toISOString(),
-        jsonData,
-        deliverables,
-        documents: results.map((d) => ({
-          name: d.name,
-          slug: d.slug,
-          status: d.status === "done" ? "done" : "error",
-          content: d.content,
-          error: d.error,
-        })),
-        images: storyboardImagesRef.current,
-        promptOverrides,
-        posterImages: posterImagesRef.current,
-        portraits: portraitsRef.current,
-        propImages: propImagesRef.current,
-        locationImages: locationImagesRef.current,
-        disabledItems,
-      });
+      if (runConfig.isRetry) {
+        updateProject(runConfig.projectId, (project) => ({
+          ...project,
+          documents: project.documents.map((doc) =>
+            doc.status === "done" ? doc : written.find((d) => d.slug === doc.slug) ?? doc,
+          ),
+        }));
+      } else {
+        const project: SavedProject = {
+          title: extractTitle(jsonData),
+          createdAt: runConfig.projectId,
+          jsonData,
+          deliverables,
+          documents: written,
+          images: {},
+          promptOverrides: {},
+          posterImages: {},
+          portraits: {},
+          propImages: {},
+          locationImages: {},
+          disabledItems: {},
+        };
+        if (!mountedRef.current) {
+          saveDetachedProject(project);
+          return;
+        }
+        commitProject(project);
+      }
+
+      if (projectSnapshotRef.current) setDocuments(projectSnapshotRef.current.documents);
+      setCurrentStep(3);
     },
-    [
-      disabledItems,
-      deliverables,
-      jsonData,
-      persistProject,
-      promptOverrides,
-    ]
+    [commitProject, deliverables, jsonData, runConfig],
   );
 
   const handleDownloadAll = () => {
@@ -297,7 +406,14 @@ export function WizardShell() {
       setStorageIssue("clear");
       return;
     }
+    // The images still queued belong to the film being cleared.
+    cancelImageQueue(imageQueueRef.current);
+    imageQueueRef.current = createImageQueue();
+    pendingImageTasksRef.current = [];
+    setImageGen(IDLE_IMAGE_GEN);
+    setLatestRun(null);
     projectSnapshotRef.current = null;
+    setProjectId(null);
     setStorageIssue(null);
     setCurrentStep(1);
     setJsonData("");
@@ -312,45 +428,45 @@ export function WizardShell() {
     setDisabledItems({});
   };
 
-  const handleImagesChange = useCallback((images: Record<number, SavedImage>) => {
-    setStoryboardImages(images);
-    persistProjectPatch({ images });
-  }, [persistProjectPatch]);
+  const handleImageSave = useCallback(
+    (collection: ImageCollection, key: string | number, url: string) =>
+      projectId !== null && saveProjectImage(projectId, collection, key, url),
+    [projectId],
+  );
 
-  const handlePromptOverridesChange = useCallback((promptOverrides: Record<number, string>) => {
-    setPromptOverrides(promptOverrides);
-    persistProjectPatch({ promptOverrides });
-  }, [persistProjectPatch]);
+  const checkProjectOpen = useCallback(
+    () => projectId !== null && isProjectOpen(projectId),
+    [projectId],
+  );
 
-  const handlePosterImagesChange = useCallback((posterImages: Record<number, SavedImage>) => {
-    setPosterImages(posterImages);
-    persistProjectPatch({ posterImages });
-  }, [persistProjectPatch]);
+  const handlePromptOverrideSave = useCallback((sceneNumber: number, prompt: string) => {
+    editProject((project) => ({
+      ...project,
+      promptOverrides: { ...project.promptOverrides, [sceneNumber]: prompt },
+    }));
+  }, [editProject]);
 
-  const handlePortraitsChange = useCallback((portraits: Record<string, SavedImage>) => {
-    setPortraits(portraits);
-    persistProjectPatch({ portraits });
-  }, [persistProjectPatch]);
+  const handleDisabledItemsChange = useCallback((disabledItems: Record<string, boolean>) => {
+    editProject((project) => ({ ...project, disabledItems }));
+  }, [editProject]);
 
-  const handlePropImagesChange = useCallback((images: Record<string, SavedImage>) => {
-    setPropImages(images);
-    persistProjectPatch({ propImages: images });
-  }, [persistProjectPatch]);
+  const handleJsonDataChange = useCallback((jsonData: string) => {
+    editProject((project) => ({ ...project, jsonData }));
+  }, [editProject]);
 
-  const handleLocationImagesChange = useCallback((images: Record<string, SavedImage>) => {
-    setLocationImages(images);
-    persistProjectPatch({ locationImages: images });
-  }, [persistProjectPatch]);
-
-  const handleDisabledItemsChange = useCallback((disabled: Record<string, boolean>) => {
-    setDisabledItems(disabled);
-    persistProjectPatch({ disabledItems: disabled });
-  }, [persistProjectPatch]);
-
-  const handleJsonDataChange = useCallback((newJsonData: string) => {
-    setJsonData(newJsonData);
-    persistProjectPatch({ jsonData: newJsonData });
-  }, [persistProjectPatch]);
+  const handleDocumentUpdate = useCallback(
+    (slug: string, update: (content: string) => string) => {
+      editProject((project) => ({
+        ...project,
+        documents: project.documents.map((doc) =>
+          doc.slug === slug && doc.content !== null
+            ? { ...doc, content: update(doc.content) }
+            : doc,
+        ),
+      }));
+    },
+    [editProject],
+  );
 
   // --- Image generation: task queue ---
   //
@@ -358,64 +474,28 @@ export function WizardShell() {
   // is ready; storyboard + poster images fire the moment their parent Claude
   // doc lands. Everything runs in the background in parallel with text
   // generation. A single worker drains the queue with 500ms stagger between
-  // task starts — each task runs independently and updates its accumulator
-  // ref atomically (JS's single-threaded event loop makes the read-modify-
-  // write safe for concurrent task resolutions).
-  type ImageTaskKind = "portrait" | "prop" | "location" | "storyboard" | "poster";
-  type ImageTask = {
-    key: string;
-    kind: ImageTaskKind;
-    run: (falKey: string) => Promise<void>;
-  };
-
+  // task starts — each task runs independently and merges its image into the
+  // latest version of the project it was queued for.
   const [imageGen, setImageGen] = useState<{
     running: boolean;
     done: number;
     total: number;
     failed: number;
-  }>({ running: false, done: 0, total: 0, failed: 0 });
+  }>(IDLE_IMAGE_GEN);
 
-  const imageQueueRef = useRef<ImageTask[]>([]);
-  const imageEnqueuedKeysRef = useRef<Set<string>>(new Set());
-  const imageWorkerActiveRef = useRef(false);
-  const imageInFlightRef = useRef(0);
-  const imageCancelRef = useRef(false);
+  const imageQueueRef = useRef<ImageQueue>(createImageQueue());
 
-  // Leaving the workspace (Share, or the logo link) is a client-side
-  // navigation, so the image worker would otherwise keep draining its queue
-  // from an unmounted shell: no progress badge, no way to cancel, and saves
-  // racing the next shell's. Stop new work when the shell goes away. Requests
-  // already in flight still finish, as they do on a manual cancel.
-  useEffect(() => {
-    const queue = imageQueueRef.current;
-    const enqueuedKeys = imageEnqueuedKeysRef.current;
-    return () => {
-      imageCancelRef.current = true;
-      queue.length = 0;
-      enqueuedKeys.clear();
-    };
-  }, []);
-
-  // Accumulator refs stay in sync with state so concurrent tasks can merge
-  // results without clobbering each other. Declared BEFORE the auto-enqueue
-  // effect so hydration syncs land before we start reading refs.
   const falKeyRef = useRef<string>(falKey);
-  const promptOverridesRef = useRef<Record<number, string>>(promptOverrides);
   const deckImageModelRef = useRef<ImageModel>(settings.deckImageModel);
   const posterImageModelRef = useRef<ImageModel>(settings.posterImageModel);
   const pendingImageTasksRef = useRef<ImageTask[]>([]);
 
-  useEffect(() => { portraitsRef.current = portraits; }, [portraits]);
-  useEffect(() => { propImagesRef.current = propImages; }, [propImages]);
-  useEffect(() => { locationImagesRef.current = locationImages; }, [locationImages]);
-  useEffect(() => { storyboardImagesRef.current = storyboardImages; }, [storyboardImages]);
-  useEffect(() => { posterImagesRef.current = posterImages; }, [posterImages]);
   useEffect(() => { falKeyRef.current = falKey; }, [falKey]);
-  useEffect(() => { promptOverridesRef.current = promptOverrides; }, [promptOverrides]);
   useEffect(() => { deckImageModelRef.current = settings.deckImageModel; }, [settings.deckImageModel]);
   useEffect(() => { posterImageModelRef.current = settings.posterImageModel; }, [settings.posterImageModel]);
 
   const buildPortraitTasks = (
+    projectId: string,
     json: string,
     existing: Record<string, SavedImage>,
   ): ImageTask[] => {
@@ -442,9 +522,7 @@ export function WizardShell() {
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const { url } = await res.json();
-          const next = { ...portraitsRef.current, [char.name]: { status: "done" as const, url } };
-          portraitsRef.current = next;
-          handlePortraitsChange(next);
+          saveProjectImage(projectId, "portraits", char.name, url);
         },
       });
     }
@@ -452,6 +530,7 @@ export function WizardShell() {
   };
 
   const buildPropTasks = (
+    projectId: string,
     json: string,
     existing: Record<string, SavedImage>,
   ): ImageTask[] => {
@@ -478,9 +557,7 @@ export function WizardShell() {
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const { url } = await res.json();
-          const next = { ...propImagesRef.current, [prop.item]: { status: "done" as const, url } };
-          propImagesRef.current = next;
-          handlePropImagesChange(next);
+          saveProjectImage(projectId, "propImages", prop.item, url);
         },
       });
     }
@@ -488,6 +565,7 @@ export function WizardShell() {
   };
 
   const buildLocationTasks = (
+    projectId: string,
     json: string,
     existing: Record<string, SavedImage>,
   ): ImageTask[] => {
@@ -535,12 +613,7 @@ export function WizardShell() {
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const { url } = await res.json();
-          const next = {
-            ...locationImagesRef.current,
-            [key]: { status: "done" as const, url },
-          };
-          locationImagesRef.current = next;
-          handleLocationImagesChange(next);
+          saveProjectImage(projectId, "locationImages", key, url);
         },
       });
     }
@@ -548,6 +621,7 @@ export function WizardShell() {
   };
 
   const buildStoryboardTasks = (
+    projectId: string,
     sbContent: string,
     existing: Record<number, SavedImage>,
     overrides: Record<number, string>,
@@ -577,9 +651,7 @@ export function WizardShell() {
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const { url } = await res.json();
-            const next = { ...storyboardImagesRef.current, [num]: { status: "done" as const, url } };
-            storyboardImagesRef.current = next;
-            handleImagesChange(next);
+            saveProjectImage(projectId, "images", num, url);
           },
         });
       }
@@ -588,6 +660,7 @@ export function WizardShell() {
   };
 
   const buildPosterTasks = (
+    projectId: string,
     posterContent: string,
     existing: Record<number, SavedImage>,
   ): ImageTask[] => {
@@ -628,19 +701,16 @@ export function WizardShell() {
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const { url } = await res.json();
-          const next = { ...posterImagesRef.current, [num]: { status: "done" as const, url } };
-          posterImagesRef.current = next;
-          handlePosterImagesChange(next);
+          saveProjectImage(projectId, "posterImages", num, url);
         },
       });
     }
     return tasks;
   };
 
-  function runImageWorker() {
-    if (imageWorkerActiveRef.current) return;
-    imageWorkerActiveRef.current = true;
-    imageCancelRef.current = false;
+  function runImageWorker(queue: ImageQueue) {
+    if (queue.workerActive) return;
+    queue.workerActive = true;
     (async () => {
       let paymentAborted = false;
       // Outer loop: after the drain + settle cycle, re-check the queue. If
@@ -648,18 +718,18 @@ export function WizardShell() {
       // tasks to finish, those tasks would otherwise be orphaned here —
       // adding this re-check means the worker picks up mid-settle enqueues
       // instead of going idle with unprocessed tasks sitting in the queue.
-      while (!imageCancelRef.current) {
+      while (!queue.cancelled) {
         // Drain loop — fire tasks with 500ms stagger between starts.
-        while (imageQueueRef.current.length > 0) {
-          if (imageCancelRef.current) break;
+        while (queue.tasks.length > 0) {
+          if (queue.cancelled) break;
           const fk = falKeyRef.current;
           if (!fk) {
-            imageQueueRef.current.length = 0;
-            imageEnqueuedKeysRef.current.clear();
+            queue.tasks.length = 0;
+            queue.enqueuedKeys.clear();
             break;
           }
-          const task = imageQueueRef.current.shift()!;
-          imageInFlightRef.current++;
+          const task = queue.tasks.shift()!;
+          queue.inFlight++;
           // Fire-and-forget — stagger starts by 500ms but let each task
           // resolve independently so a slow one doesn't block the rest.
           task.run(fk)
@@ -667,22 +737,23 @@ export function WizardShell() {
               const msg = e instanceof Error ? e.message : String(e);
               if (/402|payment|quota|insufficient/.test(msg)) {
                 paymentAborted = true;
-                imageCancelRef.current = true;
-                imageQueueRef.current.length = 0;
+                cancelImageQueue(queue);
                 console.error("[images] credits exhausted", msg);
               } else {
                 console.error(`[images] ${task.kind} ${task.key} failed:`, msg);
               }
+              if (imageQueueRef.current !== queue) return;
               setImageGen((p) => ({ ...p, failed: p.failed + 1 }));
             })
             .finally(() => {
-              imageInFlightRef.current--;
-              imageEnqueuedKeysRef.current.delete(task.key);
+              queue.inFlight--;
+              queue.enqueuedKeys.delete(task.key);
+              if (imageQueueRef.current !== queue) return;
               setImageGen((p) => {
                 const newDone = p.done + 1;
                 const idle =
-                  imageQueueRef.current.length === 0 &&
-                  imageInFlightRef.current === 0;
+                  queue.tasks.length === 0 &&
+                  queue.inFlight === 0;
                 // On the final settle, snap counters clean so the next wave
                 // starts from 0/0 instead of inheriting stale progress.
                 if (idle) {
@@ -701,14 +772,14 @@ export function WizardShell() {
           await new Promise((r) => setTimeout(r, 500));
         }
         // Wait for the last in-flight tasks to settle.
-        while (imageInFlightRef.current > 0) {
+        while (queue.inFlight > 0) {
           await new Promise((r) => setTimeout(r, 100));
         }
         // Re-check: if enqueue pushed new tasks while we were settling, loop
         // back into the drain phase instead of going idle.
-        if (imageQueueRef.current.length === 0) break;
+        if (queue.tasks.length === 0) break;
       }
-      imageWorkerActiveRef.current = false;
+      queue.workerActive = false;
       if (paymentAborted) {
         alert("Image generation stopped — your fal.ai API key is out of credits.");
       }
@@ -720,11 +791,14 @@ export function WizardShell() {
   // tasks can be retried on a subsequent manual run.
   const enqueueImageTasks = useCallback((tasks: ImageTask[]) => {
     if (!falKeyRef.current) return;
-    const novel = tasks.filter((t) => !imageEnqueuedKeysRef.current.has(t.key));
+    // A cancelled queue's worker is on its way out and would drop new tasks.
+    if (imageQueueRef.current.cancelled) imageQueueRef.current = createImageQueue();
+    const queue = imageQueueRef.current;
+    const novel = tasks.filter((t) => !queue.enqueuedKeys.has(t.key));
     if (novel.length === 0) return;
-    for (const t of novel) imageEnqueuedKeysRef.current.add(t.key);
-    imageQueueRef.current.push(...novel);
-    const workerWasIdle = !imageWorkerActiveRef.current;
+    for (const t of novel) queue.enqueuedKeys.add(t.key);
+    queue.tasks.push(...novel);
+    const workerWasIdle = !queue.workerActive;
     // When the worker was idle, we're starting a fresh wave — reset counters
     // so the progress badge reads cleanly for this run.
     setImageGen((p) =>
@@ -732,42 +806,54 @@ export function WizardShell() {
         ? { running: true, done: 0, total: novel.length, failed: 0 }
         : { ...p, total: p.total + novel.length, running: true },
     );
-    if (workerWasIdle) runImageWorker();
+    if (workerWasIdle) runImageWorker(queue);
   }, []);
 
-  const cancelImageGen = () => {
-    imageCancelRef.current = true;
-    imageQueueRef.current.length = 0;
-    imageEnqueuedKeysRef.current.clear();
-  };
+  // Leaving the workspace (Share, or the logo link) is a client-side
+  // navigation, so the image worker would otherwise keep draining its queue
+  // from an unmounted shell: no progress badge and no way to cancel. Stop new
+  // work when the shell goes away. Requests already in flight still finish, as
+  // they do on a manual cancel.
+  useEffect(() => {
+    return () => {
+      const queue = imageQueueRef.current;
+      cancelImageQueue(queue);
+    };
+  }, []);
 
   const handleGenerateAllImages = () => {
     if (imageGen.running) {
-      cancelImageGen();
+      cancelImageQueue(imageQueueRef.current);
       return;
     }
-    if (!jsonData) return;
+    const project = projectSnapshotRef.current;
+    if (!jsonData || !project) return;
 
     const selected = new Set(deliverables);
     const tasks: ImageTask[] = [];
     if (selected.has("cast-and-crew")) {
-      tasks.push(...buildPortraitTasks(jsonData, portraitsRef.current));
+      tasks.push(...buildPortraitTasks(project.createdAt, jsonData, project.portraits ?? {}));
     }
     if (selected.has("production")) {
-      tasks.push(...buildPropTasks(jsonData, propImagesRef.current));
+      tasks.push(...buildPropTasks(project.createdAt, jsonData, project.propImages ?? {}));
     }
     if (selected.has("locations")) {
-      tasks.push(...buildLocationTasks(jsonData, locationImagesRef.current));
+      tasks.push(...buildLocationTasks(project.createdAt, jsonData, project.locationImages ?? {}));
     }
     const sbDoc = documents.find((d) => d.slug === "storyboard-prompts");
     if (selected.has("storyboards") && sbDoc?.content) {
       tasks.push(
-        ...buildStoryboardTasks(sbDoc.content, storyboardImagesRef.current, promptOverridesRef.current),
+        ...buildStoryboardTasks(
+          project.createdAt,
+          sbDoc.content,
+          project.images ?? {},
+          project.promptOverrides ?? {},
+        ),
       );
     }
     const posterDoc = documents.find((d) => d.slug === "poster-concepts");
     if (selected.has("posters") && posterDoc?.content) {
-      tasks.push(...buildPosterTasks(posterDoc.content, posterImagesRef.current));
+      tasks.push(...buildPosterTasks(project.createdAt, posterDoc.content, project.posterImages ?? {}));
     }
 
     pendingImageTasksRef.current = tasks;
@@ -783,22 +869,6 @@ export function WizardShell() {
     setShowImageConfirmation(false);
     enqueueImageTasks(pendingImageTasksRef.current);
     pendingImageTasksRef.current = [];
-  };
-
-  const handleDocumentUpdate = (slug: string, newContent: string) => {
-    const updated = documents.map((d) =>
-      d.slug === slug ? { ...d, content: newContent } : d
-    );
-    setDocuments(updated);
-    persistProjectPatch({
-      documents: updated.map((d) => ({
-        name: d.name,
-        slug: d.slug,
-        status: d.status === "done" ? ("done" as const) : ("error" as const),
-        content: d.content,
-        error: d.error,
-      })),
-    });
   };
 
   if (!hydrated) {
@@ -1040,7 +1110,7 @@ export function WizardShell() {
               textModel={runConfig.model}
               jsonData={jsonData}
               documents={documents}
-              setDocuments={setDocuments}
+              setDocuments={setRunDocuments}
               onComplete={handleGenerationComplete}
               onStop={() =>
                 // Stop cancels the requests in flight; those sections go back
@@ -1064,18 +1134,15 @@ export function WizardShell() {
             onRetryFailed={handleRetryFailed}
             onOpenSettings={() => setShowSettings(true)}
             onDocumentUpdate={handleDocumentUpdate}
+            isProjectOpen={checkProjectOpen}
+            onImageSave={handleImageSave}
             storyboardImages={storyboardImages}
-            onStoryboardImagesChange={handleImagesChange}
             promptOverrides={promptOverrides}
-            onPromptOverridesChange={handlePromptOverridesChange}
+            onPromptOverrideSave={handlePromptOverrideSave}
             posterImages={posterImages}
-            onPosterImagesChange={handlePosterImagesChange}
             portraits={portraits}
-            onPortraitsChange={handlePortraitsChange}
             propImages={propImages}
-            onPropImagesChange={handlePropImagesChange}
             locationImages={locationImages}
-            onLocationImagesChange={handleLocationImagesChange}
             disabledItems={disabledItems}
             onDisabledItemsChange={handleDisabledItemsChange}
           />

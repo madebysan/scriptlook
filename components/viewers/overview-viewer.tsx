@@ -97,7 +97,7 @@ export function parseOverview(md: string): ParsedOverview {
 type OverviewViewerProps = {
   content: string;
   jsonData?: string;
-  onContentUpdate?: (newContent: string) => void;
+  onContentUpdate?: (update: (content: string) => string) => void;
   posterContent?: string | null;
   posterImages?: Record<number, SavedImage>;
   onNavigateToPosters?: () => void;
@@ -153,8 +153,7 @@ export function OverviewViewer({
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const { content: newSection } = await res.json();
-      const updated = replaceMarkdownSection(content, sectionHeading, newSection);
-      onContentUpdate(updated);
+      onContentUpdate((current) => replaceMarkdownSection(current, sectionHeading, newSection));
     });
   }
 
@@ -167,15 +166,13 @@ export function OverviewViewer({
       "## Film Identity",
       ...updatedIdentity.map((item) => `- **${item.label}:** ${item.value}`),
     ].join("\n");
-    const updated = replaceMarkdownSection(content, "Film Identity", newSectionMd);
-    onContentUpdate(updated);
+    onContentUpdate((current) => replaceMarkdownSection(current, "Film Identity", newSectionMd));
   }
 
   function handleLoglineEdit(newValue: string) {
     if (!onContentUpdate) return;
     const newSectionMd = `## Logline\n${newValue}`;
-    const updated = replaceMarkdownSection(content, "Logline", newSectionMd);
-    onContentUpdate(updated);
+    onContentUpdate((current) => replaceMarkdownSection(current, "Logline", newSectionMd));
   }
 
   const hasCarousel = !!posterContent && !!posterImages && Object.keys(posterImages).length > 0;

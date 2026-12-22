@@ -31,6 +31,12 @@ export function replaceMarkdownSection(
   return before + trimmed + needsTrailingNewline + after;
 }
 
+// The viewers read one field per line, so a line break typed into a field would
+// cut off everything after it.
+export function toSingleLine(value: string): string {
+  return value.replace(/\s*[\r\n\u2028\u2029]\s*/g, " ");
+}
+
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
