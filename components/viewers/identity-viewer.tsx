@@ -7,7 +7,7 @@ import { SectionHead } from "@/components/ui/section-head";
 import { SectionLabelPill } from "@/components/ui/inline-chip";
 import { ShuffleButton, useShuffleState } from "@/components/ui/shuffle-button";
 import { EditableText } from "@/components/ui/editable-text";
-import { replaceMarkdownSection } from "@/lib/markdown-utils";
+import { replaceMarkdownSection, toSingleLine } from "@/lib/markdown-utils";
 import { useApiKeys } from "@/lib/api-keys-context";
 
 type ColorEntry = { name: string; hex: string; description: string };
@@ -15,7 +15,7 @@ type ColorEntry = { name: string; hex: string; description: string };
 type IdentityViewerProps = {
   jsonData: string;
   moodContent: string | null;
-  onMoodContentUpdate?: (newContent: string) => void;
+  onMoodContentUpdate?: (update: (content: string) => string) => void;
 };
 
 function parsePalette(md: string | null): ColorEntry[] {
@@ -80,15 +80,14 @@ export function IdentityViewer({
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const { content: newSection } = await res.json();
-      const updated = replaceMarkdownSection(moodContent, "Color Palette", newSection);
-      onMoodContentUpdate(updated);
+      onMoodContentUpdate((current) => replaceMarkdownSection(current, "Color Palette", newSection));
     });
   };
 
   function handleColorEdit(hex: string, field: "name" | "description", newValue: string) {
     if (!moodContent || !onMoodContentUpdate) return;
     const updatedPalette = palette.map((c) =>
-      c.hex === hex ? { ...c, [field]: newValue } : c,
+      c.hex === hex ? { ...c, [field]: toSingleLine(newValue) } : c,
     );
     const newSectionMd = [
       "## Color Palette",
@@ -96,8 +95,7 @@ export function IdentityViewer({
         (c) => `- **${c.name}** \`${c.hex}\` — ${c.description}`,
       ),
     ].join("\n");
-    const updated = replaceMarkdownSection(moodContent, "Color Palette", newSectionMd);
-    onMoodContentUpdate(updated);
+    onMoodContentUpdate((current) => replaceMarkdownSection(current, "Color Palette", newSectionMd));
   }
 
   return (

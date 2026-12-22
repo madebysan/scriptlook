@@ -110,10 +110,12 @@ type SavedImage = { status: "done"; url: string };
 type PosterConceptsViewerProps = {
   content: string;
   savedImages: Record<number, SavedImage>;
-  onImagesChange: (images: Record<number, SavedImage>) => void;
+  // Returns false once the project is gone, so a batch can stop.
+  onImageSave: (conceptNumber: number, url: string) => boolean;
+  isProjectOpen: () => boolean;
 };
 
-export function PosterConceptsViewer({ content, savedImages, onImagesChange }: PosterConceptsViewerProps) {
+export function PosterConceptsViewer({ content, savedImages, onImageSave, isProjectOpen }: PosterConceptsViewerProps) {
   const { intro, concepts } = useMemo(() => parsePosterConcepts(content), [content]);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [copiedColorKey, setCopiedColorKey] = useState<string | null>(null);
@@ -203,10 +205,8 @@ export function PosterConceptsViewer({ content, savedImages, onImagesChange }: P
     });
   };
 
-  // Fetch one poster image. Caller is responsible for merging into the
-  // accumulated saved state — see generateAllPosters for the batch pattern.
-  // Avoids the stale-closure bug where sequential spreads would wipe each
-  // other's work in the parent.
+  // Fetch one poster image. The caller saves it with onImageSave, which adds
+  // just this image to the latest saved set.
   const fetchPosterImage = async (
     concept: PosterConcept,
     falKey: string,
@@ -243,7 +243,7 @@ export function PosterConceptsViewer({ content, savedImages, onImagesChange }: P
     if (!keys) return;
     const result = await fetchPosterImage(concept, keys.falKey);
     if (result) {
-      onImagesChange({ ...savedImages, [concept.number]: { status: "done", url: result.url } });
+      onImageSave(concept.number, result.url);
     }
   };
 
@@ -258,16 +258,11 @@ export function PosterConceptsViewer({ content, savedImages, onImagesChange }: P
     setGeneratingAll(true);
     setGenAllProgress({ done: 0, total: toGenerate.length });
 
-    let accumulated: Record<number, SavedImage> = { ...savedImages };
-
     for (let i = 0; i < toGenerate.length; i++) {
-      if (cancelRef.current) break;
+      if (cancelRef.current || !isProjectOpen()) break;
       const concept = toGenerate[i];
       const result = await fetchPosterImage(concept, keys.falKey);
-      if (result) {
-        accumulated = { ...accumulated, [concept.number]: { status: "done", url: result.url } };
-        onImagesChange(accumulated);
-      }
+      if (result && !onImageSave(concept.number, result.url)) break;
       setGenAllProgress({ done: i + 1, total: toGenerate.length });
     }
 

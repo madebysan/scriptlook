@@ -21,6 +21,7 @@ import {
   type ReportSectionNavItem,
 } from "@/components/ui/report-section-nav";
 import type { DocumentResult } from "./wizard-shell";
+import type { ImageCollection } from "@/lib/project-session";
 import type { SavedImage } from "@/lib/reports";
 import {
   getReportSections,
@@ -140,19 +141,17 @@ type StepResultsProps = {
   onStartOver: () => void;
   onRetryFailed: () => void;
   onOpenSettings: () => void;
-  onDocumentUpdate?: (slug: string, newContent: string) => void;
+  onDocumentUpdate?: (slug: string, update: (content: string) => string) => void;
+  // Both return false once the project is gone, so a batch can stop.
+  isProjectOpen: () => boolean;
+  onImageSave: (collection: ImageCollection, key: string | number, url: string) => boolean;
   storyboardImages: Record<number, SavedImage>;
-  onStoryboardImagesChange: (images: Record<number, SavedImage>) => void;
   promptOverrides: Record<number, string>;
-  onPromptOverridesChange: (overrides: Record<number, string>) => void;
+  onPromptOverrideSave: (sceneNumber: number, prompt: string) => void;
   posterImages: Record<number, SavedImage>;
-  onPosterImagesChange: (images: Record<number, SavedImage>) => void;
   portraits: Record<string, SavedImage>;
-  onPortraitsChange: (portraits: Record<string, SavedImage>) => void;
   propImages: Record<string, SavedImage>;
-  onPropImagesChange: (images: Record<string, SavedImage>) => void;
   locationImages: Record<string, SavedImage>;
-  onLocationImagesChange: (images: Record<string, SavedImage>) => void;
   disabledItems: Record<string, boolean>;
   onDisabledItemsChange: (items: Record<string, boolean>) => void;
 };
@@ -166,18 +165,15 @@ export function StepResults({
   onRetryFailed,
   onOpenSettings,
   onDocumentUpdate,
+  isProjectOpen,
+  onImageSave,
   storyboardImages,
-  onStoryboardImagesChange,
   promptOverrides,
-  onPromptOverridesChange,
+  onPromptOverrideSave,
   posterImages,
-  onPosterImagesChange,
   portraits,
-  onPortraitsChange,
   propImages,
-  onPropImagesChange,
   locationImages,
-  onLocationImagesChange,
   disabledItems,
   onDisabledItemsChange,
 }: StepResultsProps) {
@@ -369,7 +365,7 @@ export function StepResults({
                   jsonData={jsonData}
                   onContentUpdate={
                     onDocumentUpdate
-                      ? (c) => onDocumentUpdate("overview", c)
+                      ? (update) => onDocumentUpdate("overview", update)
                       : undefined
                   }
                   posterContent={posterContent}
@@ -388,7 +384,7 @@ export function StepResults({
                   jsonData={jsonData}
                   onContentUpdate={
                     onDocumentUpdate
-                      ? (c) => onDocumentUpdate("mood-and-tone", c)
+                      ? (update) => onDocumentUpdate("mood-and-tone", update)
                       : undefined
                   }
                 />
@@ -404,14 +400,15 @@ export function StepResults({
                   jsonData={jsonData}
                   onContentChange={
                     onDocumentUpdate
-                      ? (c) => onDocumentUpdate("scene-breakdown", c)
+                      ? (update) => onDocumentUpdate("scene-breakdown", update)
                       : undefined
                   }
                   storyboardContent={storyboardContent}
                   storyboardImages={storyboardImages}
-                  onStoryboardImagesChange={onStoryboardImagesChange}
+                  onStoryboardImageSave={(sceneNumber, url) => onImageSave("images", sceneNumber, url)}
+                  isProjectOpen={isProjectOpen}
                   promptOverrides={promptOverrides}
-                  onPromptOverridesChange={onPromptOverridesChange}
+                  onPromptOverrideSave={onPromptOverrideSave}
                 />
               ) : (
                 <GenerationPending label="Scenes" />
@@ -422,7 +419,8 @@ export function StepResults({
               <LocationsViewer
                 jsonData={jsonData}
                 locationImages={locationImages}
-                onLocationImagesChange={onLocationImagesChange}
+                onLocationImageSave={(key, url) => onImageSave("locationImages", key, url)}
+                isProjectOpen={isProjectOpen}
               />
             )}
 
@@ -431,7 +429,8 @@ export function StepResults({
                 jsonData={jsonData}
                 onJsonDataChange={onJsonDataChange}
                 portraits={portraits}
-                onPortraitsChange={onPortraitsChange}
+                onPortraitSave={(name, url) => onImageSave("portraits", name, url)}
+                isProjectOpen={isProjectOpen}
                 disabledItems={disabledItems}
                 onDisabledItemsChange={onDisabledItemsChange}
               />
@@ -441,7 +440,8 @@ export function StepResults({
               <ProductionViewer
                 jsonData={jsonData}
                 propImages={propImages}
-                onPropImagesChange={onPropImagesChange}
+                onPropImageSave={(item, url) => onImageSave("propImages", item, url)}
+                isProjectOpen={isProjectOpen}
               />
             )}
 
@@ -451,7 +451,7 @@ export function StepResults({
                 moodContent={moodContent}
                 onMoodContentUpdate={
                   onDocumentUpdate
-                    ? (c) => onDocumentUpdate("mood-and-tone", c)
+                    ? (update) => onDocumentUpdate("mood-and-tone", update)
                     : undefined
                 }
               />
@@ -461,7 +461,8 @@ export function StepResults({
               <PostersViewer
                 posterContent={posterContent}
                 posterImages={posterImages}
-                onPosterImagesChange={onPosterImagesChange}
+                onPosterImageSave={(number, url) => onImageSave("posterImages", number, url)}
+                isProjectOpen={isProjectOpen}
               />
             )}
 

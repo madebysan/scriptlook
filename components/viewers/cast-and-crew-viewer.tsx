@@ -23,7 +23,9 @@ type CastAndCrewViewerProps = {
   jsonData: string;
   onJsonDataChange?: (newJsonData: string) => void;
   portraits: Record<string, SavedImage>;
-  onPortraitsChange: (portraits: Record<string, SavedImage>) => void;
+  // Returns false once the project is gone, so a batch can stop.
+  onPortraitSave: (name: string, url: string) => boolean;
+  isProjectOpen: () => boolean;
   disabledItems: Record<string, boolean>;
   onDisabledItemsChange: (items: Record<string, boolean>) => void;
 };
@@ -273,7 +275,8 @@ export function CastAndCrewViewer({
   jsonData,
   onJsonDataChange,
   portraits,
-  onPortraitsChange,
+  onPortraitSave,
+  isProjectOpen,
   disabledItems,
   onDisabledItemsChange,
 }: CastAndCrewViewerProps) {
@@ -334,11 +337,8 @@ export function CastAndCrewViewer({
 
   const missingCount = characters.filter((c) => !portraits[c.name]).length;
 
-  // Fetches one portrait and returns the result — the caller is responsible
-  // for merging it into whatever "accumulated saved state" it's threading
-  // through a batch. This avoids the stale-closure bug when multiple calls
-  // happen sequentially: each call's spread of `portraits` would otherwise
-  // wipe previous calls' work.
+  // Fetches one portrait and returns the result. The caller saves it with
+  // onPortraitSave, which adds just this portrait to the latest saved set.
   const fetchPortrait = async (
     char: CharacterData,
     falKey: string,
@@ -372,7 +372,7 @@ export function CastAndCrewViewer({
     if (!keys) return;
     const result = await fetchPortrait(char, keys.falKey);
     if (result) {
-      onPortraitsChange({ ...portraits, [char.name]: { status: "done", url: result.url } });
+      onPortraitSave(char.name, result.url);
     }
   };
 
@@ -387,18 +387,11 @@ export function CastAndCrewViewer({
     setGeneratingAll(true);
     setGenAllProgress({ done: 0, total: toGenerate.length });
 
-    // Thread a local accumulator so each onPortraitsChange call contains the
-    // complete state including all previously generated portraits in this run.
-    let accumulated: Record<string, SavedImage> = { ...portraits };
-
     for (let i = 0; i < toGenerate.length; i++) {
-      if (cancelRef.current) break;
+      if (cancelRef.current || !isProjectOpen()) break;
       const char = toGenerate[i];
       const result = await fetchPortrait(char, keys.falKey);
-      if (result) {
-        accumulated = { ...accumulated, [char.name]: { status: "done", url: result.url } };
-        onPortraitsChange(accumulated);
-      }
+      if (result && !onPortraitSave(char.name, result.url)) break;
       setGenAllProgress({ done: i + 1, total: toGenerate.length });
     }
 
